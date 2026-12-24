@@ -683,6 +683,24 @@ fn send_backpressure_multi_senders() {
     assert_eq!(item, 2);
 }
 
+#[test]
+fn try_send_preserves_poll_ready_waker() {
+    let (waker, counter) = new_count_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let (mut tx, mut rx) = mpsc::channel(1);
+    tx.try_send(1).unwrap();
+    tx.try_send(2).unwrap();
+
+    assert_eq!(tx.poll_ready(&mut cx), Poll::Pending);
+    assert!(tx.try_send(2).is_err());
+    assert_eq!(counter, 0);
+
+    assert_eq!(block_on(rx.next()), Some(1));
+    assert_eq!(counter, 1);
+    assert_eq!(tx.poll_ready(&mut cx), Poll::Ready(Ok(())));
+}
+
 /// Test that empty channel has zero length and that non-empty channel has length equal to number
 /// of enqueued items
 #[test]
