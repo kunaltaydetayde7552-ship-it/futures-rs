@@ -200,6 +200,32 @@ const REGISTERING: usize = 0b01;
 /// The waker currently registered with the `AtomicWaker` cell is being woken.
 const WAKING: usize = 0b10;
 
+struct RegisterGuard<'a> {
+    state: &'a AtomicUsize,
+    armed: bool,
+}
+
+impl<'a> RegisterGuard<'a> {
+    fn new(state: &'a AtomicUsize) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RegisterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // `register` owns the registering lock. If cloning or dropping a
+            // waker panics, release that lock so later registrations and wakes
+            // can make progress.
+            self.state.swap(WAITING, AcqRel);
+        }
+    }
+}
+
 impl AtomicWaker {
     /// Create an `AtomicWaker`.
     pub const fn new() -> Self {
@@ -270,6 +296,7 @@ impl AtomicWaker {
             WAITING => {
                 unsafe {
                     // Locked acquired, update the waker cell
+                    let mut guard = RegisterGuard::new(&self.state);
 
                     // Avoid cloning the waker if the old waker will awaken the same task.
                     match &*self.waker.get() {
@@ -288,6 +315,7 @@ impl AtomicWaker {
                     // wakers, we need to acquire their releases, so success needs
                     // to do both.
                     let res = self.state.compare_exchange(REGISTERING, WAITING, AcqRel, Acquire);
+                    guard.disarm();
 
                     match res {
                         Ok(_) => {
@@ -419,3 +447,75 @@ impl fmt::Debug for AtomicWaker {
 
 unsafe impl Send for AtomicWaker {}
 unsafe impl Sync for AtomicWaker {}
+
+#[cfg(test)]
+mod tests {
+    use super::AtomicWaker;
+    use core::task::{RawWaker, RawWakerVTable, Waker};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn clone_count_waker(data: *const ()) -> RawWaker {
+        Arc::increment_strong_count(data.cast::<AtomicUsize>());
+        RawWaker::new(data, &COUNT_WAKER_VTABLE)
+    }
+
+    unsafe fn wake_count_waker(data: *const ()) {
+        let counter = Arc::from_raw(data.cast::<AtomicUsize>());
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe fn wake_count_waker_by_ref(data: *const ()) {
+        (&*data.cast::<AtomicUsize>()).fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe fn drop_count_waker(data: *const ()) {
+        drop(Arc::from_raw(data.cast::<AtomicUsize>()));
+    }
+
+    static COUNT_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        clone_count_waker,
+        wake_count_waker,
+        wake_count_waker_by_ref,
+        drop_count_waker,
+    );
+
+    fn count_waker(counter: &Arc<AtomicUsize>) -> Waker {
+        let data = Arc::into_raw(counter.clone()).cast::<()>();
+        // SAFETY: `data` owns one `Arc` reference and the vtable maintains the
+        // reference count for every clone, wake, and drop operation.
+        unsafe { Waker::from_raw(RawWaker::new(data, &COUNT_WAKER_VTABLE)) }
+    }
+
+    unsafe fn clone_panic_waker(_: *const ()) -> RawWaker {
+        panic!("panic while cloning waker");
+    }
+
+    unsafe fn noop_waker(_: *const ()) {}
+
+    static PANIC_WAKER_VTABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_panic_waker, noop_waker, noop_waker, noop_waker);
+
+    fn panic_clone_waker() -> Waker {
+        // SAFETY: all vtable operations are no-ops except the intentional
+        // clone panic used by this regression test.
+        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &PANIC_WAKER_VTABLE)) }
+    }
+
+    #[test]
+    fn register_panic_does_not_stick_registering_state() {
+        let atomic_waker = AtomicWaker::new();
+        let panic_waker = panic_clone_waker();
+
+        let result = catch_unwind(AssertUnwindSafe(|| atomic_waker.register(&panic_waker)));
+        assert!(result.is_err());
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let waker = count_waker(&counter);
+        atomic_waker.register(&waker);
+        atomic_waker.wake();
+
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+}
